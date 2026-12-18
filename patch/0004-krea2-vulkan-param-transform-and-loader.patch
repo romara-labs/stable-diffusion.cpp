@@ -1,19 +1,61 @@
 diff --git a/src/core/ggml_runner.h b/src/core/ggml_runner.h
-index 9524824..f4400e5 100644
+index 113e10a..76762a1 100644
 --- a/src/core/ggml_runner.h
 +++ b/src/core/ggml_runner.h
-@@ -72,6 +72,9 @@ struct GGMLRunnerContext {
+@@ -74,10 +74,23 @@ struct WeightAdapter {
+     virtual size_t get_extra_graph_size() = 0;
+ };
+ 
++struct ParamTransform {
++    std::function<bool(const std::string&, const ggml_tensor*)> matches;
++    std::function<void(const std::string&, ggml_tensor*, bool)> apply;
++
++    explicit operator bool() const { return static_cast<bool>(apply); }
++    bool applies_to(const std::string& name, const ggml_tensor* tensor) const {
++        return apply && (!matches || matches(name, tensor));
++    }
++};
++
+ struct GGMLRunnerContext {
      ggml_backend_t backend                                           = nullptr;
      ggml_context* ggml_ctx                                           = nullptr;
      ggml_cgraph* graph                                               = nullptr;
-+    // True when the runner registered a load-time parameter transform. The model manager
++    // True when the runner registered a load-time parameter transform. Weight loading
 +    // applies it before any loaded parameter can be used by the graph.
 +    bool param_transform_registered                                  = false;
-     bool flash_attn_enabled                                          = false;
-     bool sage_attn_enabled                                           = false;
+     SDAttentionType attn_type                                        = SDAttentionType::DEFAULT;
+     bool requantize_to_i8                                            = false;
      float linear_scale                                               = 0.f;
+diff --git a/src/dgl/models/dit.cpp b/src/dgl/models/dit.cpp
+index 0c21ad4..bf90dc6 100644
+--- a/src/dgl/models/dit.cpp
++++ b/src/dgl/models/dit.cpp
+@@ -78,6 +78,7 @@ namespace sd::dgl::models {
+         if (!check_quantized_attention(diffusion_model->attention_type())) {
+             return false;
+         }
++        model_weights->set_param_transform(runtime_.component, diffusion_model->get_param_transform());
+         return runtime_.register_runner_params(runtime_.component, diffusion_model) &&
+                runtime_.register_runner_params(ModelComponent::HighNoiseDiffusion, high_noise_diffusion_model);
+     }
+diff --git a/src/dgl/models/vae.cpp b/src/dgl/models/vae.cpp
+index cf6c048..cb37245 100644
+--- a/src/dgl/models/vae.cpp
++++ b/src/dgl/models/vae.cpp
+@@ -69,6 +69,11 @@ namespace sd::dgl::models {
+         if (!first_stage_model)
+             return false;
+         runtime_.configure_runner(*first_stage_model, true);
++        if (sd_version_is_krea2(version()) &&
++            sd_backend_is(runtime_.backend_manager.runtime_backend(SDBackendModule::VAE), "Vulkan")) {
++            LOG_INFO("Using Conv2d direct in the Krea2 Vulkan VAE");
++            first_stage_model->set_conv2d_direct_enabled(true);
++        }
+         return runtime_.register_runner_params(runtime_.component, first_stage_model);
+     }
+ 
 diff --git a/src/model/diffusion/krea2.hpp b/src/model/diffusion/krea2.hpp
-index 54dd6fd..e87a51f 100644
+index 4c3f5d9..e2bfe5b 100644
 --- a/src/model/diffusion/krea2.hpp
 +++ b/src/model/diffusion/krea2.hpp
 @@ -11,7 +11,6 @@
@@ -81,7 +123,7 @@ index 54dd6fd..e87a51f 100644
          int64_t hidden_size;
 @@ -187,9 +234,20 @@ namespace Krea2 {
              if (ctx->weight_adapter) {
-                 scale = ctx->weight_adapter->patch_weight(ctx, scale, prefix + "scale.weight");
+                 scale = ctx->weight_adapter->patch_weight(ctx, scale, prefix + "scale");
              }
 -            scale = ggml_add(ctx->ggml_ctx, scale, ggml_ext_ones(ctx, scale->ne[0], 1, 1, 1));
 -            x     = ggml_rms_norm(ctx->ggml_ctx, x, eps);
@@ -136,7 +178,7 @@ index 54dd6fd..e87a51f 100644
 +            if (rope.enabled()) {
 +                q   = apply_krea2_rope(ctx->ggml_ctx, q, rope);  // [d_head, L, heads*N]
 +                k   = apply_krea2_rope(ctx->ggml_ctx, k, rope);  // [d_head, L, kv_heads*N]
-+                out = ggml_ext_attention_ext(ctx, q, k, v, heads, mask, true, ctx->flash_attn_enabled);
++                out = ggml_ext_attention_ext(ctx, q, k, v, heads, mask, true, ctx->attn_type);
 +            } else {
 +                out = attention_no_rope(ctx, q, k, v, mask);
 +            }
@@ -289,7 +331,7 @@ index 54dd6fd..e87a51f 100644
  
          Krea2Runner(ggml_backend_t backend,
                      const String2TensorStorage& tensor_storage_map      = {},
-@@ -731,6 +841,33 @@ namespace Krea2 {
+@@ -731,6 +841,38 @@ namespace Krea2 {
              return "krea2";
          }
  
@@ -304,33 +346,38 @@ index 54dd6fd..e87a51f 100644
 +        // false for the first graph, which then adds +1 to weights the loader folds a moment
 +        // later, applying it twice. The invariant that actually holds is per tensor: the
 +        // loader folds each scale before anything can use it.
-+        std::function<void(const std::string&, ggml_tensor*, bool)> get_param_transform() override {
++        ParamTransform get_param_transform() override {
 +            param_transform_registered_ = true;
-+            return [](const std::string& name, ggml_tensor* t, bool) {
-+                if (t == nullptr || t->type != GGML_TYPE_F32 || !ends_with(name, ".scale")) {
-+                    return;
-+                }
-+                const int64_t n = ggml_nelements(t);
-+                std::vector<float> v(static_cast<size_t>(n));
-+                ggml_backend_tensor_get(t, v.data(), 0, v.size() * sizeof(float));
-+                for (float& x : v) {
-+                    x += 1.0f;
-+                }
-+                ggml_backend_tensor_set(t, v.data(), 0, v.size() * sizeof(float));
++            return {
++                [](const std::string& name, const ggml_tensor* t) {
++                    return t != nullptr && t->type == GGML_TYPE_F32 && ends_with(name, ".scale");
++                },
++                [](const std::string& name, ggml_tensor* t, bool) {
++                    if (t == nullptr || t->type != GGML_TYPE_F32 || !ends_with(name, ".scale")) {
++                        return;
++                    }
++                    const int64_t n = ggml_nelements(t);
++                    std::vector<float> v(static_cast<size_t>(n));
++                    ggml_backend_tensor_get(t, v.data(), 0, v.size() * sizeof(float));
++                    for (float& x : v) {
++                        x += 1.0f;
++                    }
++                    ggml_backend_tensor_set(t, v.data(), 0, v.size() * sizeof(float));
++                },
 +            };
 +        }
 +
          void get_param_tensors(std::map<std::string, ggml_tensor*>& tensors, const std::string& prefix) override {
              model.get_param_tensors(tensors, prefix);
          }
-@@ -753,26 +890,29 @@ namespace Krea2 {
+@@ -754,26 +896,29 @@ namespace Krea2 {
                  ref_latents.push_back(make_input(ref_latent_tensor));
              }
  
 -            sd::PECacheKey pe_key("krea2.pe");
 -            pe_key.add_shape(x).add_shape(context).add(config.theta).add(config.axes_dim).add(config.axes_dim_sum);
 -            pe_key.add(circular_x_enabled).add(circular_y_enabled).add(config.patch_size).add_shapes(ref_latents);
--            pe_key.add(ref_image_params.ref_index_mode);
+-            pe_key.add(ref_index_mode);
 -            auto pe = make_input(pe_cache_.get_or_create(pe_key, [&]() {
 -                auto pe_vec = finish_rope_pe(gen_krea2_pe(static_cast<int>(x->ne[1]),
 -                                                          static_cast<int>(x->ne[0]),
@@ -340,13 +387,13 @@ index 54dd6fd..e87a51f 100644
 -                                                          config.theta,
 -                                                          config.axes_dim,
 -                                                          ref_latents,
--                                                          ref_image_params.ref_index_mode));
+-                                                          ref_index_mode));
 -                int pos_len = static_cast<int>(pe_vec.size() / config.axes_dim_sum / 2);
 -                return sd::Tensor<float>({2, 2, config.axes_dim_sum / 2, pos_len}, std::move(pe_vec));
 -            }));
 -
 -            auto runner_ctx  = get_context();
--            ggml_tensor* out = model.forward(&runner_ctx, x, timesteps, context, pe, ref_latents, ref_image_params.force_ref_timestep_zero);
+-            ggml_tensor* out = model.forward(&runner_ctx, x, timesteps, context, pe, ref_latents, force_ref_timestep_zero);
 +            rope_data = gen_krea2_rope_data(static_cast<int>(x->ne[1]),
 +                                            static_cast<int>(x->ne[0]),
 +                                            config.patch_size,
@@ -356,7 +403,7 @@ index 54dd6fd..e87a51f 100644
 +                                            config.axes_dim,
 +                                            config.head_dim(),
 +                                            ref_latents,
-+                                            ref_image_params.ref_index_mode);
++                                            ref_index_mode);
 +
 +            Krea2Rope rope;
 +            rope.theta = config.theta;
@@ -369,36 +416,28 @@ index 54dd6fd..e87a51f 100644
 +            auto runner_ctx                       = get_context();
 +            runner_ctx.graph                      = gf;
 +            runner_ctx.param_transform_registered = param_transform_registered_;
-+            ggml_tensor* out                      = model.forward(&runner_ctx, x, timesteps, context, rope, ref_latents, ref_image_params.force_ref_timestep_zero);
++            ggml_tensor* out                      = model.forward(&runner_ctx, x, timesteps, context, rope, ref_latents, force_ref_timestep_zero);
              ggml_build_forward_expand(gf, out);
              return gf;
          }
 diff --git a/src/model/diffusion/model.hpp b/src/model/diffusion/model.hpp
-index ed20c80..0ec3a93 100644
+index 0297e73..99ca24f 100644
 --- a/src/model/diffusion/model.hpp
 +++ b/src/model/diffusion/model.hpp
-@@ -1,6 +1,7 @@
- #ifndef __SD_MODEL_DIFFUSION_MODEL_HPP__
- #define __SD_MODEL_DIFFUSION_MODEL_HPP__
- 
-+#include <functional>
- #include <string>
- #include <utility>
- #include <variant>
-@@ -248,6 +249,11 @@ public:
+@@ -214,6 +214,11 @@ public:
  
      virtual void get_param_tensors(std::map<std::string, ggml_tensor*>& tensors,
                                     const std::string& prefix) = 0;
 +
-+    // Optional in-place transform applied to each parameter once, right after it is loaded.
++    // Optional in-place transform applied to matching parameters once, right after load.
 +    // `loras_active` means a LoRA delta will be added to this weight afterwards, so a
 +    // transform the delta cannot commute with must decline. Empty means no transform.
-+    virtual std::function<void(const std::string&, ggml_tensor*, bool)> get_param_transform() { return {}; }
++    virtual ParamTransform get_param_transform() { return {}; }
  };
  
  #endif  // __SD_MODEL_DIFFUSION_MODEL_HPP__
 diff --git a/src/model/vae/wan_vae.hpp b/src/model/vae/wan_vae.hpp
-index d44fe92..2862152 100644
+index e7ba240..54f912b 100644
 --- a/src/model/vae/wan_vae.hpp
 +++ b/src/model/vae/wan_vae.hpp
 @@ -81,6 +81,68 @@ namespace WAN {
@@ -471,7 +510,7 @@ index d44fe92..2862152 100644
                  x = ggml_concat(ctx->ggml_ctx, cache_x, x, 2);
                  lp2 -= (int)cache_x->ne[2];
 diff --git a/src/model_loader.cpp b/src/model_loader.cpp
-index 9e88711..1639780 100644
+index 057f676..2e46aee 100644
 --- a/src/model_loader.cpp
 +++ b/src/model_loader.cpp
 @@ -2,6 +2,7 @@
@@ -482,7 +521,7 @@ index 9e88711..1639780 100644
  #include <cstdarg>
  #include <cstdlib>
  #include <filesystem>
-@@ -1182,11 +1183,25 @@ bool ModelLoader::load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
+@@ -1269,11 +1270,24 @@ bool ModelLoader::load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
  
          std::atomic<size_t> tensor_idx(0);
          std::atomic<bool> failed(false);
@@ -505,11 +544,10 @@ index 9e88711..1639780 100644
 +                        worker_wait_cv.notify_all();
 +                    }
 +                } worker_done_guard{active_workers, worker_wait_cv};
-+
                  std::ifstream file;
                  zip_t* zip = nullptr;
                  if (is_zip) {
-@@ -1381,7 +1396,22 @@ bool ModelLoader::load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
+@@ -1462,7 +1476,22 @@ bool ModelLoader::load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
                      if (dst_tensor->buffer != nullptr && !ggml_backend_buffer_is_host(dst_tensor->buffer)) {
                          t0 = ggml_time_ms();
  
@@ -531,24 +569,24 @@ index 9e88711..1639780 100644
 +                        }
 +                        std::lock_guard<std::mutex> lock(*dst_buffer_mutex);
                          ggml_backend_tensor_set(dst_tensor, convert_buf, 0, ggml_nbytes(dst_tensor));
- 
-                         t1 = ggml_time_ms();
-@@ -1396,9 +1426,9 @@ bool ModelLoader::load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
+                         if (transfer_stats)
+                             transfer_stats->upload_bytes.fetch_add(ggml_nbytes(dst_tensor), std::memory_order_relaxed);
+@@ -1479,9 +1508,9 @@ bool ModelLoader::load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
              });
          }
  
--        while (true) {
-+        while (active_workers.load() > 0 && !failed) {
+-        while (log_progress) {
++        while (log_progress && active_workers.load() > 0 && !failed) {
              size_t current_idx = tensor_idx.load();
 -            if (current_idx >= tensors_to_process.size() || failed) {
 +            if (current_idx >= tensors_to_process.size()) {
                  break;
              }
              size_t curr_num       = total_tensors_processed + current_idx;
-@@ -1409,7 +1439,10 @@ bool ModelLoader::load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
-                                       bytes_processed.load(),
-                                       elapsed_seconds);
-             }
+@@ -1490,7 +1519,10 @@ bool ModelLoader::load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
+                                   static_cast<int>(total_tensors_to_process),
+                                   bytes_processed.load(),
+                                   elapsed_seconds);
 -            std::this_thread::sleep_for(std::chrono::milliseconds(total_tensors_to_process <= 4 ? 10 : 200));
 +            std::unique_lock<std::mutex> wait_lock(worker_wait_mutex);
 +            worker_wait_cv.wait_for(wait_lock,
@@ -557,95 +595,115 @@ index 9e88711..1639780 100644
          }
  
          for (auto& w : workers) {
-diff --git a/src/model_manager.cpp b/src/model_manager.cpp
-index bfdf262..54b6bce 100644
---- a/src/model_manager.cpp
-+++ b/src/model_manager.cpp
-@@ -486,6 +486,8 @@ bool ModelManager::load_tensors_to_params_backend(const std::vector<TensorState*
-         }
-         return false;
-     }
-+    apply_param_transforms(need_load);
-+
-     struct PrepareStats {
-         size_t bytes   = 0;
-         size_t tensors = 0;
-@@ -744,6 +746,34 @@ bool ModelManager::apply_loras_to_params(const std::vector<TensorState*>& states
-     return true;
- }
- 
-+void ModelManager::set_param_transform(ModelComponent component, ParamTransformFn fn) {
-+    if (fn) {
-+        param_transforms_[component] = std::move(fn);
-+    } else {
-+        param_transforms_.erase(component);
-+    }
-+}
-+
-+void ModelManager::apply_param_transforms(const std::vector<TensorState*>& states) {
-+    if (param_transforms_.empty()) {
-+        return;
-+    }
-+    const bool loras_active = !loras_.empty();
-+    for (TensorState* state : states) {
-+        if (state == nullptr || state->tensor == nullptr || state->tensor->data == nullptr) {
-+            continue;
-+        }
-+        if (should_ignore(*state) || is_optional_missing_tensor(state->name)) {
-+            continue;
-+        }
-+        auto it = param_transforms_.find(state->component);
-+        if (it == param_transforms_.end() || !it->second) {
-+            continue;
-+        }
-+        it->second(state->name, state->tensor, loras_active);
-+    }
-+}
-+
- void ModelManager::reset_lora_applied_params() {
-     std::unordered_set<TensorState*> affected;
-     for (auto& state : tensor_states_) {
 diff --git a/src/model_manager.h b/src/model_manager.h
-index f592a63..bd95b4d 100644
+index 19c6d8d..2ff505d 100644
 --- a/src/model_manager.h
 +++ b/src/model_manager.h
-@@ -2,6 +2,7 @@
- #define __MODEL_MANAGER_H__
+@@ -163,6 +163,13 @@ public:
+     void set_prefetch_disabled(bool disabled) { default_resource_.prefetch_disabled_ = disabled; }
+     void set_enable_mmap(bool enable_mmap) { default_resource_.enable_mmap_ = enable_mmap; }
+     void set_writable_mmap(bool writable_mmap) { default_resource_.writable_mmap_ = writable_mmap; }
++    void set_param_transform(ModelComponent component, ParamTransform transform) {
++        if (transform) {
++            default_resource_.param_transforms_[component] = std::move(transform);
++        } else {
++            default_resource_.param_transforms_.erase(component);
++        }
++    }
+     void set_common_ignore_tensors(std::set<std::string> ignore_tensors);
+     bool prepare_lora_sources(std::vector<LoraSpec>& loras);
+     bool set_loras(std::vector<LoraSpec> loras, SDVersion version, std::set<std::string> targets = {});
+@@ -282,6 +289,13 @@ public:
+         r.model_loader_.set_n_threads(n_threads);
+     }
+     void set_enable_mmap(bool enabled) { resource().enable_mmap_ = enabled; }
++    void set_param_transform(ModelComponent component, ParamTransform transform) {
++        if (transform) {
++            resource().param_transforms_[component] = std::move(transform);
++        } else {
++            resource().param_transforms_.erase(component);
++        }
++    }
+     void set_segmented_compute_disabled(bool disabled) { resource().segmented_compute_disabled_ = disabled; }
+     void set_prefetch_disabled(bool disabled) { resource().prefetch_disabled_ = disabled; }
+     void set_shared_weights(std::string key) { manager_->set_shared_weights(resource(), std::move(key)); }
+diff --git a/src/weights/residency.cpp b/src/weights/residency.cpp
+index ecc8fc2..081fe87 100644
+--- a/src/weights/residency.cpp
++++ b/src/weights/residency.cpp
+@@ -1004,6 +1004,12 @@ namespace sd::weights {
+         if (max_ram_bytes_ != 0 && state.resource->writable_mmap_) {
+             return false;
+         }
++        if (auto it = state.resource->param_transforms_.find(state.component);
++            it != state.resource->param_transforms_.end() && it->second.applies_to(state.name, state.tensor)) {
++            // Keep transformed weights out of shared persistent file mappings so reloads
++            // always start from the original file bytes.
++            return false;
++        }
+         return sd_backend_is_cpu(state.compute_backend) ||
+                sd_backend_is_cpu(state.params_backend()) ||
+                backend_supports_host_buffer(state.compute_backend);
+@@ -1220,6 +1226,11 @@ namespace sd::weights {
+         target.name        = state.name;
+         target.sources     = &state.sources;
+         target.destination = destination;
++        if (auto it = resource.param_transforms_.find(state.component);
++            it != resource.param_transforms_.end() && it->second.applies_to(state.name, destination)) {
++            target.param_transform = it->second.apply;
++            target.loras_active    = resource.has_loras_;
++        }
+         return target;
+     }
  
- #include <cstdint>
-+#include <functional>
- #include <list>
- #include <map>
- #include <memory>
-@@ -31,6 +32,15 @@ public:
-         uint64_t file_revision      = 0;
+diff --git a/src/weights/resource.h b/src/weights/resource.h
+index 6d32d67..3655aae 100644
+--- a/src/weights/resource.h
++++ b/src/weights/resource.h
+@@ -8,7 +8,9 @@
+ #include <utility>
+ #include <vector>
+ 
++#include "core/ggml_runner.h"
+ #include "ggml-backend.h"
++#include "model_component.h"
+ #include "model_loader.h"
+ 
+ namespace sd::weights {
+@@ -29,6 +31,7 @@ namespace sd::weights {
+         int n_threads_               = 0;
+         bool enable_mmap_            = false;
+         bool writable_mmap_          = false;
++        std::map<ModelComponent, ParamTransform> param_transforms_;
+ 
+         const ModelLoader& loader_for(ModelLoader::FileId file) const {
+             auto found = model_sources_.find(file);
+diff --git a/src/weights/weight_reader.cpp b/src/weights/weight_reader.cpp
+index f506f9b..ba96c57 100644
+--- a/src/weights/weight_reader.cpp
++++ b/src/weights/weight_reader.cpp
+@@ -140,6 +140,11 @@ namespace sd::weights {
+                     return false;
+             }
+         }
++        for (const auto& target : targets) {
++            if (target.param_transform && target.destination != nullptr && target.destination->data != nullptr) {
++                target.param_transform(target.name, target.destination, target.loras_active);
++            }
++        }
+         return true;
+     }
+ 
+diff --git a/src/weights/weight_reader.h b/src/weights/weight_reader.h
+index aea622a..ba47c22 100644
+--- a/src/weights/weight_reader.h
++++ b/src/weights/weight_reader.h
+@@ -24,6 +24,8 @@ namespace sd::weights {
+         // Parts concatenated in order when the weight has several sources.
+         const std::vector<TensorStorage>* sources = nullptr;
+         ggml_tensor* destination                  = nullptr;
++        std::function<void(const std::string&, ggml_tensor*, bool)> param_transform;
++        bool loras_active = false;
      };
  
-+    // Applied in place to each parameter right after it is loaded into the params backend.
-+    // Lets a model bake a layout change into its weights once instead of paying for it in
-+    // every graph. Scoped by the `desc` used at registration, and re-run on reload: a LoRA
-+    // change releases all params storage, so the reload path transforms the fresh copy.
-+    // `loras_active` warns the callee that a LoRA delta will be added to this weight, so a
-+    // transform that a delta cannot commute with (e.g. a permutation) must decline.
-+    using ParamTransformFn = std::function<void(const std::string& name, ggml_tensor* tensor, bool loras_active)>;
-+    void set_param_transform(ModelComponent component, ParamTransformFn fn);
-+
- private:
-     static constexpr size_t MAX_RESIDENCY_BLOCK_BYTES = 1024ULL * 1024ULL * 1024ULL;
- 
-@@ -117,6 +127,7 @@ private:
-     bool writable_mmap_              = false;
-     bool segmented_compute_disabled_ = false;
-     bool prefetch_disabled_          = false;
-+    std::map<ModelComponent, ParamTransformFn> param_transforms_;
- 
-     void finish_compute_backend_usage(const std::vector<TensorState*>& states);
-     void release_all();
-@@ -169,6 +180,7 @@ private:
-     bool unregister_tensor_states(const std::unordered_set<TensorState*>& states, size_t* size);
-     size_t other_runtime_resident_bytes(uintptr_t owner_id,
-                                         ggml_backend_t compute_backend) const;
-+    void apply_param_transforms(const std::vector<TensorState*>& states);
- 
- public:
-     ~ModelManager() override;
+     // Reads all targets, batching reads per file. Destinations with the same source receive the

@@ -1,5 +1,5 @@
 diff --git a/src/model_io/gguf_io.cpp b/src/model_io/gguf_io.cpp
-index 8120131..56225ff 100644
+index a66efef..a05505d 100644
 --- a/src/model_io/gguf_io.cpp
 +++ b/src/model_io/gguf_io.cpp
 @@ -3,8 +3,10 @@

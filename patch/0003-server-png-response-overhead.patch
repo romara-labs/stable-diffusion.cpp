@@ -1,53 +1,71 @@
 diff --git a/examples/common/media_io.cpp b/examples/common/media_io.cpp
-index 4159e46..523fe9f 100644
+index 12e1108..265bfd7 100644
 --- a/examples/common/media_io.cpp
 +++ b/examples/common/media_io.cpp
-@@ -42,6 +42,10 @@
+@@ -1,6 +1,7 @@
+ #include "media_io.h"
  
- namespace fs = std::filesystem;
+ #include <algorithm>
++#include <atomic>
+ #include <cctype>
+ #include <filesystem>
+ #include <sstream>
+@@ -84,6 +85,12 @@ EncodedImageFormat encoded_image_format_from_path(const std::string& path) {
+     return EncodedImageFormat::UNKNOWN;
+ }
  
++static std::atomic<int> g_png_compression_level{-1};
++
 +void set_png_compression_level(int level) {
-+    stbi_write_png_compression_level = std::clamp(level, 0, 9);
++    g_png_compression_level.store(std::clamp(level, 0, 9));
 +}
 +
- #ifdef SD_USE_WEBP
- struct WebPFreeDeleter {
-     void operator()(void* ptr) const {
+ std::vector<uint8_t> encode_image_to_vector(EncodedImageFormat format, const uint8_t* image, int width, int height, int channels, const std::string& parameters, int quality) {
+     const char* name = format == EncodedImageFormat::JPEG ? "jpeg" : format == EncodedImageFormat::PNG ? "png"
+                                                                  : format == EncodedImageFormat::WEBP  ? "webp"
+@@ -94,9 +101,16 @@ std::vector<uint8_t> encode_image_to_vector(EncodedImageFormat format, const uin
+     if (!tensor)
+         return {};
+     const auto input  = tensor_input("pixels", tensor.get());
++    std::string extra;
++    if (format == EncodedImageFormat::PNG) {
++        const int level = g_png_compression_level.load();
++        if (level >= 0) {
++            extra = ", png_compression=" + std::to_string(level);
++        }
++    }
+     const auto source = "fn main(pixels) { return image::encode(pixels, format=" + nlohmann::json(name).dump() +
+                         ", metadata=" + nlohmann::json(parameters).dump() +
+-                        ", quality=" + std::to_string(std::clamp(quality, 1, 100)) + ") }";
++                        ", quality=" + std::to_string(std::clamp(quality, 1, 100)) + extra + ") }";
+     return encoded_result(run_media(source, &input, 1));
+ }
+ 
 diff --git a/examples/common/media_io.h b/examples/common/media_io.h
-index d765db7..716d524 100644
+index 645e339..17ec734 100644
 --- a/examples/common/media_io.h
 +++ b/examples/common/media_io.h
-@@ -16,6 +16,9 @@ enum class EncodedImageFormat {
+@@ -16,6 +16,7 @@ enum class EncodedImageFormat {
+ };
  
  EncodedImageFormat encoded_image_format_from_path(const std::string& path);
- 
-+// stb stores this process-wide; configure it before starting encoding threads.
 +void set_png_compression_level(int level);
-+
- // parameters is the core sdcpp.generation/v1 JSON; empty disables both metadata formats.
- std::vector<uint8_t> encode_image_to_vector(EncodedImageFormat format,
-                                             const uint8_t* image,
+ inline sd_dgl_input_t media_path_input(const char* path) {
+     sd_dgl_input_t input{};
+     input.name         = "path";
 diff --git a/examples/server/runtime.cpp b/examples/server/runtime.cpp
-index 6ac3866..e8a86d7 100644
+index 23578dc..3f528fc 100644
 --- a/examples/server/runtime.cpp
 +++ b/examples/server/runtime.cpp
-@@ -211,6 +211,7 @@ static const std::string k_base64_chars =
- 
- std::string base64_encode(const std::vector<uint8_t>& bytes) {
-     std::string ret;
-+    ret.reserve(((bytes.size() + 2) / 3) * 4);
-     int val  = 0;
-     int valb = -6;
-     for (uint8_t c : bytes) {
-@@ -374,6 +375,7 @@ ArgOptions SDSvrParams::get_options() {
+@@ -276,6 +276,7 @@ ArgOptions SDSvrParams::get_options() {
  
      options.int_options = {
-         {"", "--listen-port", "server listen port (default: 1234)", &listen_port},
+         {"", "--listen-port", "server listen port, ignored for unix sockets (default: 1234)", &listen_port},
 +        {"", "--png-compression-level", "PNG compression level, 0-9 (default: 4)", &png_compression_level},
          {"", "--max-pending-jobs",
           "maximum number of pending async jobs (default: 64)",
           &max_pending_jobs},
-@@ -417,6 +419,11 @@ bool SDSvrParams::validate() {
+@@ -332,6 +333,11 @@ bool SDSvrParams::validate() {
          return false;
      }
  
@@ -59,23 +77,110 @@ index 6ac3866..e8a86d7 100644
      if (max_pending_jobs <= 0) {
          LOG_ERROR("error: max_pending_jobs must be greater than 0");
          return false;
-@@ -447,6 +454,7 @@ std::string SDSvrParams::to_string() const {
+@@ -363,6 +369,7 @@ std::string SDSvrParams::to_string() const {
          << "  log_level: " << log_level_name(log_level) << ",\n"
          << "  listen_ip: " << listen_ip << ",\n"
          << "  listen_port: \"" << listen_port << "\",\n"
 +        << "  png_compression_level: " << png_compression_level << ",\n"
          << "  max_pending_jobs: " << max_pending_jobs << ",\n"
          << "  completed_ttl_seconds: " << completed_ttl_seconds << ",\n"
-         << "  serve_html_path: \"" << serve_html_path << "\",\n"
+         << "  weight_residency_ttl: " << weight_residency_ttl << ",\n"
 diff --git a/examples/server/runtime.h b/examples/server/runtime.h
-index abb9766..e3ec420 100644
+index 10ac286..7e63ac9 100644
 --- a/examples/server/runtime.h
 +++ b/examples/server/runtime.h
-@@ -25,6 +25,7 @@ struct SDSvrParams {
-     int max_pending_jobs      = 64;
+@@ -29,6 +29,7 @@ struct SDSvrParams {
      int completed_ttl_seconds = 600;
+     int weight_residency_ttl  = -1;
      std::string serve_html_path;
 +    int png_compression_level = 4;
+     std::string dgl_dir = "dgl";
+     bool media_view = true;
      std::vector<std::string> model_dirs;
-     bool normal_exit         = false;
-     sd_log_level_t log_level = SD_LOG_INFO;
+diff --git a/src/dgl/bindings/media.cpp b/src/dgl/bindings/media.cpp
+index 5561f94..1d48bb3 100644
+--- a/src/dgl/bindings/media.cpp
++++ b/src/dgl/bindings/media.cpp
+@@ -25,7 +25,8 @@ namespace sd::dgl {
+ 
+     Value execute_encode_image(Values& args, RunState& state) {
+         const auto format = get_string(args, "format");
+-        return media_result(ops::encode_image(*object<sd_tensor_t>(args, "image"), media_metadata(args, state), format, int(get_int(args, "quality"))),
++        return media_result(ops::encode_image(*object<sd_tensor_t>(args, "image"), media_metadata(args, state), format,
++                                              int(get_int(args, "quality")), int(get_int(args, "png_compression"))),
+                             ops::media_mime_type(format));
+     }
+ 
+diff --git a/src/dgl/bindings/registration.cpp b/src/dgl/bindings/registration.cpp
+index 5d2d9ff..9307177 100644
+--- a/src/dgl/bindings/registration.cpp
++++ b/src/dgl/bindings/registration.cpp
+@@ -285,7 +285,7 @@ namespace sd::dgl {
+             {Kind::String}, execute_save_image);
+         registry["image::encode"] = make_operation(
+             {required("image", Kind::Tensor), choice("format", {"png", "jpeg", "webp"}, "png"), integer("quality", 1, 100, 90),
+-             optional("metadata", Kind::String)},
++             optional("metadata", Kind::String), integer("png_compression", -1, 9, -1)},
+             media_signature(), execute_encode_image);
+         registry["image::canny"] = make_operation(
+             {
+diff --git a/src/dgl/ops/image.cpp b/src/dgl/ops/image.cpp
+index bae6ee7..a6ce179 100644
+--- a/src/dgl/ops/image.cpp
++++ b/src/dgl/ops/image.cpp
+@@ -11,6 +11,7 @@
+ #include <cmath>
+ #include <cstring>
+ #include <fstream>
++#include <mutex>
+ 
+ #define STB_IMAGE_STATIC
+ #define STB_IMAGE_IMPLEMENTATION
+@@ -294,7 +295,7 @@ namespace sd::dgl::ops {
+     }
+ #endif
+ 
+-    std::vector<uint8_t> encode_image(const sd_tensor_t& input, const std::string& metadata, const std::string& format, int quality) {
++    std::vector<uint8_t> encode_image(const sd_tensor_t& input, const std::string& metadata, const std::string& format, int quality, int png_compression) {
+         const auto image = image_view(input);
+         std::vector<uint8_t> bytes;
+         auto append = [](void* context, void* data, int size) {
+@@ -331,11 +332,20 @@ namespace sd::dgl::ops {
+         if (format != "png" && format != "jpeg")
+             throw UnsupportedMedia("unsupported image output format '" + format + "'");
+         const auto parameters = metadata.empty() ? std::string{} : sd::api::generation_metadata(metadata).value("infotext", "");
+-        const bool ok         = format == "jpeg"
+-                                    ? stbi_write_jpg_to_func(append, &bytes, image.width, image.height, image.channel, image.data, quality) &&
+-                                          sd::metadata::embed_jpeg_metadata(bytes, metadata, parameters)
+-                                    : stbi_write_png_to_func(append, &bytes, image.width, image.height, image.channel, image.data, image.width * image.channel) &&
+-                                          sd::metadata::embed_png_metadata(bytes, metadata, parameters);
++        bool ok               = false;
++        if (format == "jpeg") {
++            ok = stbi_write_jpg_to_func(append, &bytes, image.width, image.height, image.channel, image.data, quality) &&
++                 sd::metadata::embed_jpeg_metadata(bytes, metadata, parameters);
++        } else {
++            static std::mutex png_encode_mutex;
++            {
++                std::lock_guard<std::mutex> lock(png_encode_mutex);
++                // stb stores PNG compression level process-wide; serialize level changes around writes.
++                stbi_write_png_compression_level = png_compression >= 0 ? std::clamp(png_compression, 0, 9) : 8;
++                ok                               = stbi_write_png_to_func(append, &bytes, image.width, image.height, image.channel, image.data, image.width * image.channel) != 0;
++            }
++            ok = ok && sd::metadata::embed_png_metadata(bytes, metadata, parameters);
++        }
+         if (!ok)
+             throw std::runtime_error("cannot encode image or generation metadata");
+         return bytes;
+diff --git a/src/dgl/ops/image.h b/src/dgl/ops/image.h
+index 599dc59..69c4b64 100644
+--- a/src/dgl/ops/image.h
++++ b/src/dgl/ops/image.h
+@@ -14,7 +14,7 @@ namespace sd::dgl::ops {
+     std::shared_ptr<sd_tensor_t> decode_image(const std::vector<uint8_t>& bytes, int requested_channels = 0, bool strict_channels = false);
+     std::vector<std::shared_ptr<sd_tensor_t>> read_image_directory(const std::filesystem::path& path, size_t max_images, int channels);
+     void save_image(const sd_tensor_t& input, const std::string& path, const std::string& metadata = {}, int quality = 90);
+-    std::vector<uint8_t> encode_image(const sd_tensor_t& input, const std::string& metadata = {}, const std::string& format = "png", int quality = 90);
++    std::vector<uint8_t> encode_image(const sd_tensor_t& input, const std::string& metadata = {}, const std::string& format = "png", int quality = 90, int png_compression = -1);
+     void embed_webp_metadata(std::vector<uint8_t>& bytes, const std::string& metadata);
+     std::shared_ptr<sd_tensor_t> decode_video_jpeg(const std::vector<uint8_t>& bytes, int width, int height);
+     std::vector<uint8_t> encode_video_jpeg(const sd::Image& image, int quality);
